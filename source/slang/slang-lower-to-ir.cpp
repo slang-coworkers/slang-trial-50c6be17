@@ -7156,7 +7156,10 @@ struct ExprLoweringVisitorBase : public ExprVisitor<Derived, LoweredValInfo>
         }
 
         // In global scope? This is a constant, and we should emit as `select` inst.
-        if (!getParentFunc(context->irBuilder->getInsertLoc().getInst()))
+        // A `static` variable's initializer is code like a function body, so a
+        // `?:` there branches and evaluates only the taken operand.
+        auto insertLoc = context->irBuilder->getInsertLoc();
+        if (!getParentFunc(insertLoc.getInst()) && !as<IRGlobalVar>(insertLoc.getFunc()))
         {
             return visitInvokeExpr(expr);
         }
