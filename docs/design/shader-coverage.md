@@ -134,8 +134,9 @@ counters are inserted, with examples, see
      loop-condition true/false arms (`for`, `while`, `do while`) and
      source `switch` case/default dispatch arms, including the
      implicit no-match default path when no `default` label exists.
-     Expression-level short-circuit and ternary branches are not
-     instrumented yet.
+     It also emits true/false arms for the condition of a scalar `?:`
+     and for the left operand of a short-circuiting `&&` / `||`,
+     including those in a `static` variable's initializer.
    - Marker ops are opaque void IR instructions. They do not reference
      a buffer at this point; the IR coverage pass rewrites them later.
    - The marker source position rides on the standard per-instruction

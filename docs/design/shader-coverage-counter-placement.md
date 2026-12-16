@@ -232,10 +232,10 @@ points. It answers "which branch outcome was selected?" It does not
 insert counters before every statement inside the selected arm.
 
 The current scope is source statement/control-flow coverage for:
-`if`/`else`, `for`/`while`/`do while` loop-condition outcomes, and
-`switch` case/default dispatch arms. Expression-level control flow,
-including short-circuit `&&` / `||` and ternary `?:`, is intentionally
-not instrumented by this mode yet. `return`, `break`, and `continue`
+`if`/`else`, `for`/`while`/`do while` loop-condition outcomes,
+`switch` case/default dispatch arms, and the expression-level control
+flow of a scalar ternary `?:` and of short-circuit `&&` / `||` (see
+below). `return`, `break`, and `continue`
 are represented through the branch arm that reaches them rather than
 as separate branch entries.
 
@@ -431,6 +431,33 @@ body_default:
 If a switch has no `default`, branch coverage creates a synthetic
 no-match default arm so the report can distinguish "no case matched"
 from "the switch was not reached."
+
+### Ternary and Short-Circuit Operators
+
+A `?:` with a scalar condition gets a true and a false arm for its
+condition, like an `if` / `else`. A short-circuiting `&&` or `||` gets
+a true and a false arm for its left operand, whose value decides
+whether the right operand is evaluated. `r = p && q;` is conceptually:
+
+```slang
+if (p)
+{
+    coverageAtomic("branch: && left operand true");
+    r = q;
+}
+else
+{
+    coverageAtomic("branch: && left operand false");
+    r = false;
+}
+```
+
+Each operator in a chain is its own site, and these operators are
+sites in the initializer of a `static` variable too. For
+`bool r = a && b;` the outcome of `b` is not recorded; when the
+expression is an `if` or loop condition, that statement's own site
+records it. A vector `?:`, vector `&&` / `||`, and `&&` / `||` under
+`-disable-short-circuit` evaluate every operand and get no entries.
 
 ## Combined Function and Branch Coverage
 
