@@ -32,7 +32,11 @@ using namespace Slang;
 //      dispatch must produce (including a zero count for an unreached
 //      branch), for both the default uint64 and opt-down uint32 counter
 //      widths.
-
+//
+// A second test follows the same recipe with `-trace-branch-coverage` over a
+// kernel whose conditional evaluation happens only inside `?:`, `&&`, and
+// `||` expressions, and validates the exact per-arm counts of each branch
+// site.
 
 namespace
 {
@@ -89,6 +93,35 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
         value += 1000u;
     }
     outputBuffer[tid.x] = value;
+}
+)";
+
+// A kernel whose conditional evaluation happens only inside expressions.
+// The condition of the `?:` and the left operand of every `&&` / `||` start
+// their own source line, so each branch site maps to exactly one line.
+// `chain` parses as `(t == 0u) || ((t != 1u) && (t != 3u))`, so its `&&`
+// runs only for the threads whose `||` left operand is false. The `static`
+// initializers run once per thread, before `computeMain`.
+static const char* const kBranchExpressionShaderSource = R"(
+RWStructuredBuffer<uint> outputBuffer;
+
+static uint gThreshold = 2u;
+static bool gEnabled = (gThreshold != 0u) && (gThreshold != 2u);
+static uint gPicked = (gThreshold == 2u) ? 1u : 0u;
+
+[shader("compute")]
+[numthreads(4, 1, 1)]
+void computeMain(uint3 tid : SV_DispatchThreadID)
+{
+    uint t = tid.x;
+    uint picked = (t == 3u) ? 10u : 20u;
+    bool both = (t != 0u) && (t != 2u);
+    bool either = (t == 1u) || (t == 2u);
+    bool chain = (t == 0u)
+        || (t != 1u)
+        && (t != 3u);
+    outputBuffer[t] = picked + uint(both) + 2u * uint(either) + 4u * uint(chain)
+        + 8u * uint(gEnabled) + 16u * gPicked;
 }
 )";
 
@@ -355,6 +388,103 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
     }
 }
 
+// Compile the branch-expression shader with `-trace-branch-coverage`,
+// execute one 4-thread group, and validate the exact true/false counts of
+// every `?:`, `&&`, and `||` branch site.
+static void runCoverageCpuRuntimeBranchExpressionTest(slang::IGlobalSession* globalSession)
+{
+    slang::CompilerOptionEntry coverageOption = {};
+    coverageOption.name = slang::CompilerOptionName::TraceBranchCoverage;
+    coverageOption.value.kind = slang::CompilerOptionValueKind::Int;
+    coverageOption.value.intValue0 = 1;
+
+    CoverageCpuDispatch dispatch;
+    compileAndDispatchCoverageKernel(
+        globalSession,
+        kBranchExpressionShaderSource,
+        &coverageOption,
+        1,
+        dispatch);
+    auto coverage = dispatch.coverage;
+
+    // The instrumented kernel must still compute correct results:
+    // outputBuffer[t] = picked + both + 2 * either + 4 * chain + 8 * gEnabled + 16 * gPicked.
+    const uint32_t expectedOutputs[kThreadCount] = {40, 39, 42, 27};
+    for (uint32_t t = 0; t < kThreadCount; ++t)
+        SLANG_CHECK(dispatch.outputValues[t] == expectedOutputs[t]);
+
+    // Each site is found by the text of the line that holds its condition:
+    // the `?:` condition, or the left operand of the `&&` / `||`.
+    struct ExpectedSite
+    {
+        const char* conditionLine;
+        uint64_t trueCount;
+        uint64_t falseCount;
+    };
+    const ExpectedSite expectedSites[] = {
+        {"uint picked = (t == 3u) ? 10u : 20u;", 1, 3},
+        {"bool both = (t != 0u) && (t != 2u);", 3, 1},
+        {"bool either = (t == 1u) || (t == 2u);", 1, 3},
+        {"bool chain = (t == 0u)", 1, 3},
+        {"|| (t != 1u)", 2, 1},
+        {"static bool gEnabled = (gThreshold != 0u) && (gThreshold != 2u);", kThreadCount, 0},
+        {"static uint gPicked = (gThreshold == 2u) ? 1u : 0u;", kThreadCount, 0},
+    };
+
+    // The kernel has no statement-level branches, so every branch entry
+    // must belong to one of the expression sites above.
+    uint32_t branchEntryCount = 0;
+    for (uint32_t i = 0; i < coverage->getEntryCount(); ++i)
+    {
+        slang::CoverageEntryInfo entry;
+        SLANG_CHECK_ABORT(coverage->getEntryInfo(i, &entry) == SLANG_OK);
+        if (entry.kind == slang::CoverageEntryKind::Branch)
+            ++branchEntryCount;
+    }
+    SLANG_CHECK(branchEntryCount == 2 * SLANG_COUNT_OF(expectedSites));
+
+    for (const auto& expected : expectedSites)
+    {
+        const uint32_t line =
+            findLineContaining(kBranchExpressionShaderSource, expected.conditionLine);
+        SLANG_CHECK_ABORT(line != 0);
+
+        // Each site has exactly one true arm and one false arm, and both
+        // arms name the same branch site.
+        uint32_t trueArmCount = 0;
+        uint32_t falseArmCount = 0;
+        uint64_t trueCount = 0;
+        uint64_t falseCount = 0;
+        uint32_t siteID = 0;
+        bool armsShareSite = true;
+        for (uint32_t i = 0; i < coverage->getEntryCount(); ++i)
+        {
+            slang::CoverageEntryInfo entry;
+            SLANG_CHECK_ABORT(coverage->getEntryInfo(i, &entry) == SLANG_OK);
+            if (entry.kind != slang::CoverageEntryKind::Branch || entry.line != line)
+                continue;
+            if (siteID == 0)
+                siteID = entry.branchSiteID;
+            armsShareSite = armsShareSite && entry.branchSiteID == siteID;
+            if (entry.branchArmKind == slang::CoverageBranchArmKind::TrueArm)
+            {
+                ++trueArmCount;
+                trueCount += dispatch.getCount(entry);
+            }
+            else if (entry.branchArmKind == slang::CoverageBranchArmKind::FalseArm)
+            {
+                ++falseArmCount;
+                falseCount += dispatch.getCount(entry);
+            }
+        }
+        SLANG_CHECK(trueArmCount == 1);
+        SLANG_CHECK(falseArmCount == 1);
+        SLANG_CHECK(armsShareSite);
+        SLANG_CHECK(trueCount == expected.trueCount);
+        SLANG_CHECK(falseCount == expected.falseCount);
+    }
+}
+
 // Return a private global session whose host-callable transition uses a real
 // downstream C++ compiler, or report the calling test as ignored when the
 // machine has none. Coverage instrumentation is gated off for the
@@ -402,4 +532,10 @@ SLANG_UNIT_TEST(coverageCpuRuntimeDispatch)
     // the opt-down width exercises `_slang_atomic_add_u32`.
     runCoverageCpuRuntimeTest(globalSession, 8);
     runCoverageCpuRuntimeTest(globalSession, 4);
+}
+
+SLANG_UNIT_TEST(coverageCpuRuntimeBranchExpressions)
+{
+    auto globalSession = createCoverageCpuGlobalSession();
+    runCoverageCpuRuntimeBranchExpressionTest(globalSession);
 }
