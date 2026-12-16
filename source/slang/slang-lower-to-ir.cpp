@@ -4088,6 +4088,30 @@ void maybeEmitDebugLine(
     SourceLoc loc = SourceLoc(),
     bool allowNullStmt = false);
 
+/// Allocate a branch-site ID, unique within this lowering context, for `-trace-branch-coverage`.
+static uint32_t allocateCoverageBranchSiteID(IRGenContext* context)
+{
+    return context->shared->nextCoverageBranchSiteID++;
+}
+
+/// Emit the marker for one arm of a branch site when `-trace-branch-coverage` is enabled.
+static void emitBranchCoverageMarker(
+    IRGenContext* context,
+    SourceLoc loc,
+    uint32_t branchSiteID,
+    uint32_t branchArmID,
+    slang::CoverageBranchArmKind branchArmKind)
+{
+    if (!context->traceBranchCoverage)
+        return;
+
+    IRBuilderSourceLocRAII sourceLocInfo(context->irBuilder, loc);
+    context->irBuilder->emitIncrementBranchCoverageCounter(
+        IRIntegerValue(branchSiteID),
+        IRIntegerValue(branchArmID),
+        IRIntegerValue(uint32_t(branchArmKind)));
+}
+
 // When lowering something callable (most commonly a function declaration),
 // we need to construct an appropriate parameter list for the IR function
 // that folds in any contributions from both the declaration itself *and*
@@ -8206,24 +8230,6 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
     // so that it can be used for a label.
     IRBlock* createBlock() { return getBuilder()->createBlock(); }
 
-    uint32_t allocateCoverageBranchSiteID() { return context->shared->nextCoverageBranchSiteID++; }
-
-    void emitBranchCoverageMarker(
-        SourceLoc loc,
-        uint32_t branchSiteID,
-        uint32_t branchArmID,
-        slang::CoverageBranchArmKind branchArmKind)
-    {
-        if (!context->traceBranchCoverage)
-            return;
-
-        IRBuilderSourceLocRAII sourceLocInfo(context->irBuilder, loc);
-        context->irBuilder->emitIncrementBranchCoverageCounter(
-            IRIntegerValue(branchSiteID),
-            IRIntegerValue(branchArmID),
-            IRIntegerValue(uint32_t(branchArmKind)));
-    }
-
     /// Does the given block have a terminator?
     bool isBlockTerminated(IRBlock* block) { return block->getTerminator() != nullptr; }
 
@@ -8373,7 +8379,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
         IRInst* ifInst = nullptr;
         uint32_t coverageBranchSiteID =
-            context->traceBranchCoverage ? allocateCoverageBranchSiteID() : 0;
+            context->traceBranchCoverage ? allocateCoverageBranchSiteID(context) : 0;
 
         if (elseStmt)
         {
@@ -8386,6 +8392,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
             insertBlock(thenBlock);
             IRBlock* prevScopeEndBlock = pushScopeBlock(afterBlock);
             emitBranchCoverageMarker(
+                context,
                 condExpr->loc,
                 coverageBranchSiteID,
                 1,
@@ -8394,6 +8401,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
             emitBranchIfNeeded(afterBlock);
             insertBlock(elseBlock);
             emitBranchCoverageMarker(
+                context,
                 condExpr->loc,
                 coverageBranchSiteID,
                 2,
@@ -8415,6 +8423,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
             IRBlock* prevScopeEndBlock = pushScopeBlock(afterBlock);
             emitBranchCoverageMarker(
+                context,
                 condExpr->loc,
                 coverageBranchSiteID,
                 1,
@@ -8425,6 +8434,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
             insertBlock(elseBlock);
             emitBranchCoverageMarker(
+                context,
                 condExpr->loc,
                 coverageBranchSiteID,
                 2,
@@ -8534,7 +8544,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
             coverageBranchLoc = condExpr->loc;
             coverageBranchSiteID =
-                context->traceBranchCoverage ? allocateCoverageBranchSiteID() : 0;
+                context->traceBranchCoverage ? allocateCoverageBranchSiteID(context) : 0;
 
             // Now we want to `break` if the loop condition is false.
             auto conditionFalseLabel = context->traceBranchCoverage ? createBlock() : breakLabel;
@@ -8544,6 +8554,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
             {
                 insertBlock(conditionFalseLabel);
                 emitBranchCoverageMarker(
+                    context,
                     coverageBranchLoc,
                     coverageBranchSiteID,
                     2,
@@ -8557,6 +8568,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
         if (coverageBranchSiteID != 0)
         {
             emitBranchCoverageMarker(
+                context,
                 coverageBranchLoc,
                 coverageBranchSiteID,
                 1,
@@ -8668,7 +8680,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
             coverageBranchLoc = condExpr->loc;
             coverageBranchSiteID =
-                context->traceBranchCoverage ? allocateCoverageBranchSiteID() : 0;
+                context->traceBranchCoverage ? allocateCoverageBranchSiteID(context) : 0;
 
             // Now we want to `break` if the loop condition is false.
             auto conditionFalseLabel = context->traceBranchCoverage ? createBlock() : breakLabel;
@@ -8678,6 +8690,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
             {
                 insertBlock(conditionFalseLabel);
                 emitBranchCoverageMarker(
+                    context,
                     coverageBranchLoc,
                     coverageBranchSiteID,
                     2,
@@ -8691,6 +8704,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
         if (coverageBranchSiteID != 0)
         {
             emitBranchCoverageMarker(
+                context,
                 coverageBranchLoc,
                 coverageBranchSiteID,
                 1,
@@ -8781,7 +8795,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
             auto mergeBlock = builder->createBlock();
             if (context->traceBranchCoverage)
             {
-                auto coverageBranchSiteID = allocateCoverageBranchSiteID();
+                auto coverageBranchSiteID = allocateCoverageBranchSiteID(context);
                 auto loopExitBlock = builder->createBlock();
                 // `invCondition` is the loop-exit test. Its true arm is the
                 // original condition's false branch, so it receives the
@@ -8790,6 +8804,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
                 insertBlock(loopExitBlock);
                 emitBranchCoverageMarker(
+                    context,
                     condExpr->loc,
                     coverageBranchSiteID,
                     2,
@@ -8798,6 +8813,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
                 insertBlock(mergeBlock);
                 emitBranchCoverageMarker(
+                    context,
                     condExpr->loc,
                     coverageBranchSiteID,
                     1,
@@ -9255,6 +9271,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
 
         SourceLoc markerLoc = armLoc.isValid() ? armLoc : info->coverageBranchFallbackLoc;
         emitBranchCoverageMarker(
+            context,
             markerLoc,
             info->coverageBranchSiteID,
             info->nextCoverageBranchArmID++,
@@ -9683,7 +9700,7 @@ struct StmtLoweringVisitor : StmtVisitor<StmtLoweringVisitor>
         info.initialBlock = initialBlock;
         info.defaultLabel = nullptr;
         info.coverageBranchSiteID =
-            context->traceBranchCoverage ? allocateCoverageBranchSiteID() : 0;
+            context->traceBranchCoverage ? allocateCoverageBranchSiteID(context) : 0;
         info.coverageBranchFallbackLoc = stmt->condition->loc;
 
         lowerSwitchCases(stmt->body, &info);
