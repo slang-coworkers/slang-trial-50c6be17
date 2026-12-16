@@ -32,6 +32,11 @@ using namespace Slang;
 //      dispatch must produce (including a zero count for an unreached
 //      branch), for both the default uint64 and opt-down uint32 counter
 //      widths.
+//
+// A second test follows the same recipe with `-trace-branch-coverage` over a
+// kernel whose conditional evaluation happens only inside `?:`, `&&`, and
+// `||` expressions, and validates the exact per-arm counts of each branch
+// site.
 
 namespace
 {
@@ -91,6 +96,35 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
 }
 )";
 
+// A kernel whose conditional evaluation happens only inside expressions.
+// The condition of the `?:` and the left operand of every `&&` / `||` start
+// their own source line, so each branch site maps to exactly one line.
+// `chain` parses as `(t == 0u) || ((t != 1u) && (t != 3u))`, so its `&&`
+// runs only for the threads whose `||` left operand is false. The `static`
+// initializers run once per thread, before `computeMain`.
+static const char* const kBranchExpressionShaderSource = R"(
+RWStructuredBuffer<uint> outputBuffer;
+
+static uint gThreshold = 2u;
+static bool gEnabled = (gThreshold != 0u) && (gThreshold != 2u);
+static uint gPicked = (gThreshold == 2u) ? 1u : 0u;
+
+[shader("compute")]
+[numthreads(4, 1, 1)]
+void computeMain(uint3 tid : SV_DispatchThreadID)
+{
+    uint t = tid.x;
+    uint picked = (t == 3u) ? 10u : 20u;
+    bool both = (t != 0u) && (t != 2u);
+    bool either = (t == 1u) || (t == 2u);
+    bool chain = (t == 0u)
+        || (t != 1u)
+        && (t != 3u);
+    outputBuffer[t] = picked + uint(both) + 2u * uint(either) + 4u * uint(chain)
+        + 8u * uint(gEnabled) + 16u * gPicked;
+}
+)";
+
 static const uint32_t kThreadCount = 4;
 static const uint32_t kLoopTripCount = 3;
 
@@ -136,29 +170,43 @@ static void diagnoseIfNeeded(slang::IBlob* diagnostics, const char* label)
     }
 }
 
-// Compile the test shader with coverage tracing at the requested counter
-// width, execute one 4-thread group in-process with a host-bound counter
-// buffer, and validate both the kernel's output values and the exact
-// per-line coverage counts.
-static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int counterByteWidth)
+// The outcome of one in-process dispatch of a coverage-instrumented kernel:
+// the kernel's output values, the counter buffer it wrote, and the coverage
+// metadata that maps counter slots back to source entries.
+struct CoverageCpuDispatch
+{
+    uint32_t outputValues[kThreadCount] = {};
+    List<uint8_t> counterBytes;
+    int counterByteWidth = 0;
+    ComPtr<slang::IMetadata> metadata;
+    slang::ICoverageTracingMetadata* coverage = nullptr;
+
+    uint64_t getCount(const slang::CoverageEntryInfo& entry) const
+    {
+        SLANG_CHECK_ABORT(entry.counterIndex < coverage->getCounterCount());
+        return readCounter(counterBytes.getBuffer(), counterByteWidth, entry.counterIndex);
+    }
+};
+
+// Compile `shaderSource` for `SLANG_SHADER_HOST_CALLABLE` with the given
+// coverage options, bind a zeroed host counter buffer through the
+// synthetic-resource metadata, and execute one 4-thread group in-process.
+static void compileAndDispatchCoverageKernel(
+    slang::IGlobalSession* globalSession,
+    const char* shaderSource,
+    slang::CompilerOptionEntry* coverageOptions,
+    uint32_t coverageOptionCount,
+    CoverageCpuDispatch& outDispatch)
 {
     slang::TargetDesc targetDesc = {};
     targetDesc.format = SLANG_SHADER_HOST_CALLABLE;
     targetDesc.profile = globalSession->findProfile("sm_5_0");
 
-    slang::CompilerOptionEntry coverageOptions[2] = {};
-    coverageOptions[0].name = slang::CompilerOptionName::TraceCoverage;
-    coverageOptions[0].value.kind = slang::CompilerOptionValueKind::Int;
-    coverageOptions[0].value.intValue0 = 1;
-    coverageOptions[1].name = slang::CompilerOptionName::TraceCoverageCounterByteWidth;
-    coverageOptions[1].value.kind = slang::CompilerOptionValueKind::Int;
-    coverageOptions[1].value.intValue0 = counterByteWidth;
-
     slang::SessionDesc sessionDesc = {};
     sessionDesc.targetCount = 1;
     sessionDesc.targets = &targetDesc;
     sessionDesc.compilerOptionEntries = coverageOptions;
-    sessionDesc.compilerOptionEntryCount = SLANG_COUNT_OF(coverageOptions);
+    sessionDesc.compilerOptionEntryCount = coverageOptionCount;
 
     ComPtr<slang::ISession> session;
     SLANG_CHECK_ABORT(globalSession->createSession(sessionDesc, session.writeRef()) == SLANG_OK);
@@ -167,7 +215,7 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
     auto module = session->loadModuleFromSourceString(
         "coverageCpuRuntime",
         "coverageCpuRuntime.slang",
-        kShaderSource,
+        shaderSource,
         diagnostics.writeRef());
     diagnoseIfNeeded(diagnostics, "loadModule");
     SLANG_CHECK_ABORT(module != nullptr);
@@ -200,15 +248,18 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
     // Discover the hidden coverage buffer through the synthetic-resource
     // metadata contract, exactly the way a direct CPU host would.
     diagnostics.setNull();
-    ComPtr<slang::IMetadata> metadata;
     SLANG_CHECK_ABORT(
-        linked->getEntryPointMetadata(0, 0, metadata.writeRef(), diagnostics.writeRef()) ==
-        SLANG_OK);
+        linked->getEntryPointMetadata(
+            0,
+            0,
+            outDispatch.metadata.writeRef(),
+            diagnostics.writeRef()) == SLANG_OK);
 
-    auto coverage = (slang::ICoverageTracingMetadata*)metadata->castAs(
+    auto coverage = (slang::ICoverageTracingMetadata*)outDispatch.metadata->castAs(
         slang::ICoverageTracingMetadata::getTypeGuid());
     SLANG_CHECK_ABORT(coverage != nullptr);
-    auto syntheticResources = (slang::ISyntheticResourceMetadata*)metadata->castAs(
+    outDispatch.coverage = coverage;
+    auto syntheticResources = (slang::ISyntheticResourceMetadata*)outDispatch.metadata->castAs(
         slang::ISyntheticResourceMetadata::getTypeGuid());
     SLANG_CHECK_ABORT(syntheticResources != nullptr);
 
@@ -229,26 +280,22 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
     SLANG_CHECK_ABORT(resourceInfo.uniformStride == int32_t(sizeof(CpuStructuredBufferView)));
 
     // A real host discovers the counter element width from the metadata
-    // rather than trusting what it asked for, so exercise that path: read
-    // `CoverageBufferInfo::elementByteWidth`, check it matches the requested
-    // width, and size the counter storage from the reported value.
+    // rather than trusting what it asked for, so the counter storage is
+    // sized from `CoverageBufferInfo::elementByteWidth`.
     slang::CoverageBufferInfo bufferInfo;
     SLANG_CHECK_ABORT(coverage->getBufferInfo(&bufferInfo) == SLANG_OK);
-    SLANG_CHECK_ABORT(bufferInfo.elementByteWidth == uint32_t(counterByteWidth));
-    const int reportedCounterByteWidth = int(bufferInfo.elementByteWidth);
+    outDispatch.counterByteWidth = int(bufferInfo.elementByteWidth);
 
     // The kernel executes in-process, so host and kernel agree on pointer
     // width and the buffer view can be patched in directly.
-    uint32_t outputValues[kThreadCount] = {};
     CpuStructuredBufferView outputView;
-    outputView.data = outputValues;
+    outputView.data = outDispatch.outputValues;
     outputView.count = kThreadCount;
 
-    List<uint8_t> counterBytes;
-    counterBytes.setCount(Index(counterCount) * reportedCounterByteWidth);
-    memset(counterBytes.getBuffer(), 0, counterBytes.getCount());
+    outDispatch.counterBytes.setCount(Index(counterCount) * outDispatch.counterByteWidth);
+    memset(outDispatch.counterBytes.getBuffer(), 0, outDispatch.counterBytes.getCount());
     CpuStructuredBufferView coverageView;
-    coverageView.data = counterBytes.getBuffer();
+    coverageView.data = outDispatch.counterBytes.getBuffer();
     coverageView.count = counterCount;
 
     // Build the global-params payload. `outputBuffer` is the only
@@ -270,11 +317,36 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
     varyingInput.endGroupID.y = 1;
     varyingInput.endGroupID.z = 1;
     computeFunc(&varyingInput, nullptr, globalParams.getBuffer());
+}
+
+// Compile the line-coverage test shader at the requested counter width,
+// execute one 4-thread group in-process with a host-bound counter buffer,
+// and validate both the kernel's output values and the exact per-line
+// coverage counts.
+static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int counterByteWidth)
+{
+    slang::CompilerOptionEntry coverageOptions[2] = {};
+    coverageOptions[0].name = slang::CompilerOptionName::TraceCoverage;
+    coverageOptions[0].value.kind = slang::CompilerOptionValueKind::Int;
+    coverageOptions[0].value.intValue0 = 1;
+    coverageOptions[1].name = slang::CompilerOptionName::TraceCoverageCounterByteWidth;
+    coverageOptions[1].value.kind = slang::CompilerOptionValueKind::Int;
+    coverageOptions[1].value.intValue0 = counterByteWidth;
+
+    CoverageCpuDispatch dispatch;
+    compileAndDispatchCoverageKernel(
+        globalSession,
+        kShaderSource,
+        coverageOptions,
+        SLANG_COUNT_OF(coverageOptions),
+        dispatch);
+    SLANG_CHECK_ABORT(dispatch.counterByteWidth == counterByteWidth);
+    auto coverage = dispatch.coverage;
 
     // The instrumented kernel must still compute correct results:
     // outputBuffer[t] = t + (0 + 1 + 2).
     for (uint32_t t = 0; t < kThreadCount; ++t)
-        SLANG_CHECK(outputValues[t] == t + 3);
+        SLANG_CHECK(dispatch.outputValues[t] == t + 3);
 
     // Expected exact execution counts per single-statement source line.
     struct ExpectedLine
@@ -308,24 +380,118 @@ static void runCoverageCpuRuntimeTest(slang::IGlobalSession* globalSession, int 
                 continue;
             if (entry.line != line)
                 continue;
-            SLANG_CHECK_ABORT(entry.counterIndex < counterCount);
             ++entriesOnLine;
-            totalCount +=
-                readCounter(counterBytes.getBuffer(), reportedCounterByteWidth, entry.counterIndex);
+            totalCount += dispatch.getCount(entry);
         }
         SLANG_CHECK(entriesOnLine == 1);
         SLANG_CHECK(totalCount == expected.expectedCount);
     }
 }
 
-} // anonymous namespace
-
-SLANG_UNIT_TEST(coverageCpuRuntimeDispatch)
+// Compile the branch-expression shader with `-trace-branch-coverage`,
+// execute one 4-thread group, and validate the exact true/false counts of
+// every `?:`, `&&`, and `||` branch site.
+static void runCoverageCpuRuntimeBranchExpressionTest(slang::IGlobalSession* globalSession)
 {
-    // Coverage instrumentation is gated off for the LLVM-emitted CPU path
-    // (`isCoverageInstrumentationTargetSupported`), and `slang-llvm` availability
-    // varies per machine, so this test requires a real downstream C++ compiler
-    // and pins it for the host-callable transition on a private global session.
+    slang::CompilerOptionEntry coverageOption = {};
+    coverageOption.name = slang::CompilerOptionName::TraceBranchCoverage;
+    coverageOption.value.kind = slang::CompilerOptionValueKind::Int;
+    coverageOption.value.intValue0 = 1;
+
+    CoverageCpuDispatch dispatch;
+    compileAndDispatchCoverageKernel(
+        globalSession,
+        kBranchExpressionShaderSource,
+        &coverageOption,
+        1,
+        dispatch);
+    auto coverage = dispatch.coverage;
+
+    // The instrumented kernel must still compute correct results:
+    // outputBuffer[t] = picked + both + 2 * either + 4 * chain + 8 * gEnabled + 16 * gPicked.
+    const uint32_t expectedOutputs[kThreadCount] = {40, 39, 42, 27};
+    for (uint32_t t = 0; t < kThreadCount; ++t)
+        SLANG_CHECK(dispatch.outputValues[t] == expectedOutputs[t]);
+
+    // Each site is found by the text of the line that holds its condition:
+    // the `?:` condition, or the left operand of the `&&` / `||`.
+    struct ExpectedSite
+    {
+        const char* conditionLine;
+        uint64_t trueCount;
+        uint64_t falseCount;
+    };
+    const ExpectedSite expectedSites[] = {
+        {"uint picked = (t == 3u) ? 10u : 20u;", 1, 3},
+        {"bool both = (t != 0u) && (t != 2u);", 3, 1},
+        {"bool either = (t == 1u) || (t == 2u);", 1, 3},
+        {"bool chain = (t == 0u)", 1, 3},
+        {"|| (t != 1u)", 2, 1},
+        {"static bool gEnabled = (gThreshold != 0u) && (gThreshold != 2u);", kThreadCount, 0},
+        {"static uint gPicked = (gThreshold == 2u) ? 1u : 0u;", kThreadCount, 0},
+    };
+
+    // The kernel has no statement-level branches, so every branch entry
+    // must belong to one of the expression sites above.
+    uint32_t branchEntryCount = 0;
+    for (uint32_t i = 0; i < coverage->getEntryCount(); ++i)
+    {
+        slang::CoverageEntryInfo entry;
+        SLANG_CHECK_ABORT(coverage->getEntryInfo(i, &entry) == SLANG_OK);
+        if (entry.kind == slang::CoverageEntryKind::Branch)
+            ++branchEntryCount;
+    }
+    SLANG_CHECK(branchEntryCount == 2 * SLANG_COUNT_OF(expectedSites));
+
+    for (const auto& expected : expectedSites)
+    {
+        const uint32_t line =
+            findLineContaining(kBranchExpressionShaderSource, expected.conditionLine);
+        SLANG_CHECK_ABORT(line != 0);
+
+        // Each site has exactly one true arm and one false arm, and both
+        // arms name the same branch site.
+        uint32_t trueArmCount = 0;
+        uint32_t falseArmCount = 0;
+        uint64_t trueCount = 0;
+        uint64_t falseCount = 0;
+        uint32_t siteID = 0;
+        bool armsShareSite = true;
+        for (uint32_t i = 0; i < coverage->getEntryCount(); ++i)
+        {
+            slang::CoverageEntryInfo entry;
+            SLANG_CHECK_ABORT(coverage->getEntryInfo(i, &entry) == SLANG_OK);
+            if (entry.kind != slang::CoverageEntryKind::Branch || entry.line != line)
+                continue;
+            if (siteID == 0)
+                siteID = entry.branchSiteID;
+            armsShareSite = armsShareSite && entry.branchSiteID == siteID;
+            if (entry.branchArmKind == slang::CoverageBranchArmKind::TrueArm)
+            {
+                ++trueArmCount;
+                trueCount += dispatch.getCount(entry);
+            }
+            else if (entry.branchArmKind == slang::CoverageBranchArmKind::FalseArm)
+            {
+                ++falseArmCount;
+                falseCount += dispatch.getCount(entry);
+            }
+        }
+        SLANG_CHECK(trueArmCount == 1);
+        SLANG_CHECK(falseArmCount == 1);
+        SLANG_CHECK(armsShareSite);
+        SLANG_CHECK(trueCount == expected.trueCount);
+        SLANG_CHECK(falseCount == expected.falseCount);
+    }
+}
+
+// Return a private global session whose host-callable transition uses a real
+// downstream C++ compiler, or report the calling test as ignored when the
+// machine has none. Coverage instrumentation is gated off for the
+// LLVM-emitted CPU path (`isCoverageInstrumentationTargetSupported`), and
+// `slang-llvm` availability varies per machine, so the compiler is pinned.
+static ComPtr<slang::IGlobalSession> createCoverageCpuGlobalSession()
+{
     ComPtr<slang::IGlobalSession> globalSession;
     SLANG_CHECK_ABORT(
         slang_createGlobalSession(SLANG_API_VERSION, globalSession.writeRef()) == SLANG_OK);
@@ -353,9 +519,23 @@ SLANG_UNIT_TEST(coverageCpuRuntimeDispatch)
         SLANG_CPP_SOURCE,
         SLANG_SHADER_HOST_CALLABLE,
         cppCompiler);
+    return globalSession;
+}
+
+} // anonymous namespace
+
+SLANG_UNIT_TEST(coverageCpuRuntimeDispatch)
+{
+    auto globalSession = createCoverageCpuGlobalSession();
 
     // Default 64-bit counters exercise `_slang_atomic_add_u64` at runtime;
     // the opt-down width exercises `_slang_atomic_add_u32`.
     runCoverageCpuRuntimeTest(globalSession, 8);
     runCoverageCpuRuntimeTest(globalSession, 4);
+}
+
+SLANG_UNIT_TEST(coverageCpuRuntimeBranchExpressions)
+{
+    auto globalSession = createCoverageCpuGlobalSession();
+    runCoverageCpuRuntimeBranchExpressionTest(globalSession);
 }

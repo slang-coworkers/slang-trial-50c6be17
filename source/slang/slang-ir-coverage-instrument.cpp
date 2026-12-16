@@ -1092,13 +1092,15 @@ struct CoverageFunctionExitAnalysis
 };
 
 // Collect every coverage marker op in the module. Deterministic traversal:
-// module-scope insts in declaration order, then each function's blocks in
-// order, then each block's insts in position order.
+// module-scope insts in declaration order, then the blocks of each function or
+// global-variable initializer in order, then each block's insts in position
+// order. Initializers carry markers too: a short-circuiting `&&` / `||` in a
+// `static` variable's initializer branches just as it does in a function body.
 static void collectCoverageMarkerOps(IRModule* module, List<IRInst*>& out)
 {
-    auto visitFunc = [&](IRFunc* func)
+    auto visitCode = [&](IRGlobalValueWithCode* code)
     {
-        for (auto block : func->getBlocks())
+        for (auto block : code->getBlocks())
             for (auto inst = block->getFirstInst(); inst; inst = inst->getNextInst())
                 if (isCoverageMarkerOp(inst->getOp()))
                     out.add(inst);
@@ -1107,15 +1109,17 @@ static void collectCoverageMarkerOps(IRModule* module, List<IRInst*>& out)
     for (auto inst : module->getGlobalInsts())
     {
         if (auto func = as<IRFunc>(inst))
-            visitFunc(func);
+            visitCode(func);
+        else if (auto globalVar = as<IRGlobalVar>(inst))
+            visitCode(globalVar);
         else if (auto generic = as<IRGeneric>(inst))
         {
             // `findInnerMostGenericReturnVal` peels off all nested
             // `IRGeneric` layers (multi-parameter generics lower to
             // `Generic<T> { Generic<U> { Func } }`); a single layer
-            // would miss the function in those cases.
-            if (auto inner = as<IRFunc>(findInnerMostGenericReturnVal(generic)))
-                visitFunc(inner);
+            // would miss the function or `static` member variable in those cases.
+            if (auto inner = as<IRGlobalValueWithCode>(findInnerMostGenericReturnVal(generic)))
+                visitCode(inner);
         }
     }
 }
@@ -1184,7 +1188,7 @@ struct CoverageInstrumenter
 {
     struct BranchSiteRemap
     {
-        IRFunc* parentFunc = nullptr;
+        IRGlobalValueWithCode* parentCode = nullptr;
         uint32_t originalSiteID = 0;
         uint32_t remappedSiteID = 0;
     };
@@ -1261,20 +1265,22 @@ struct CoverageInstrumenter
     uint32_t getRemappedBranchSiteID(IRInst* markerOp, uint32_t originalSiteID)
     {
         SLANG_RELEASE_ASSERT(originalSiteID != 0);
-        auto parentFunc = getParentFunc(markerOp);
-        SLANG_RELEASE_ASSERT(parentFunc);
+        // Markers sit directly in a block of the function or global-variable
+        // initializer that evaluates the branch.
+        auto parentCode = as<IRGlobalValueWithCode>(markerOp->getParent()->getParent());
+        SLANG_RELEASE_ASSERT(parentCode);
 
         // Lowering assigns branch-site IDs before module linking, so IDs are
         // only unique within that lowering context. Remap them here to a single
         // metadata-local namespace while preserving all arms of the same branch.
         for (auto& remap : branchSiteRemaps)
         {
-            if (remap.parentFunc == parentFunc && remap.originalSiteID == originalSiteID)
+            if (remap.parentCode == parentCode && remap.originalSiteID == originalSiteID)
                 return remap.remappedSiteID;
         }
 
         BranchSiteRemap remap;
-        remap.parentFunc = parentFunc;
+        remap.parentCode = parentCode;
         remap.originalSiteID = originalSiteID;
         remap.remappedSiteID = nextBranchSiteID++;
         branchSiteRemaps.add(remap);
@@ -1643,7 +1649,7 @@ void assignCoverageCounterSlots(
                 // Same block: the run continues unless something
                 // between the two markers can abandon the invocation.
                 // The scan below relies on a precondition from
-                // `collectCoverageMarkerOps`, which walks each function's
+                // `collectCoverageMarkerOps`, which walks each function's and initializer's
                 // blocks in order and each block's insts in position
                 // order: markers from one block arrive contiguously and
                 // in position order, so `markerOp` is reachable by
